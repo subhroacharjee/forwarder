@@ -4,7 +4,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net"
+	"sync"
+	"time"
 
 	"github.com/subhroacharjee/forwarder/internal"
 )
@@ -42,17 +45,6 @@ func main() {
 		return
 	}
 
-	// Now we start dial on the target and check if we can connect to it. If we can't connect to the target, we should exit with an error message.
-	// If we can connect to the target, we should start listening on the specified listen address and port.
-	// When a client connects to the listen address and port, we should accept the connection and start forwarding any bytes received from the client to the target host and port.
-
-	conn, err := net.Dial("tcp", cfg.Target)
-	if err != nil {
-		fmt.Printf("Error connecting to target %s: %v\n", cfg.Target, err)
-		return
-	}
-
-	defer conn.Close()
 	// If we can connect to the target, we should start listening on the specified listen address and port.
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
@@ -62,21 +54,64 @@ func main() {
 
 	defer ln.Close()
 
-	fmt.Printf("Listening on %s and forwarding to %s\n", cfg.Listen, cfg.Target)
+	// for each incoming connection, we should create a new goroutine to handle the connection and forward the bytes to the target host and port.
+	for id := 1; ; id++ {
+		client, err := ln.Accept()
+		if err != nil {
+			fmt.Printf("Error accepting connection: %v\n", err)
+			continue
+		}
 
-	// First we need to accept incoming connections on the listen address and port.
-	// Now this client should be added to a broadcast list, and any bytes received from the client should be forwarded to the target host and port.
-	// Every client on the broadcast list should receive any bytes received from the target host and port.
-	// And in between if target is unreachable we should close the connection to the target and remove all the clients from the broadcast list and close their connections as well, quitting the program with an error message.
-	// In case any client disconnects, we should remove it from the broadcast list and close its connection.
+		go handle(id, client, cfg.Target)
+	}
+}
 
-	clientManager := internal.NewClientManager(conn)
-	bc := internal.NewBroadcastChannel(clientManager)
-	done := make(chan struct{})
-	go broadcastMessageFromTarget(conn, bc, done)
-	go clientManager.RemoveTerminatedClients()
-	go clientManager.ListenLoop(ln)
+// handle handles the incoming connection and forwards the bytes to the target host and port.
+// It also forwards the bytes received from the target host and port back to the client.
+// It uses io.Copy to copy the bytes from the client to the target and from the target to the client.
+// It also uses a wait group to wait for both the copy operations to finish before closing the connections.
+// It creates a new dial connection with the target to isolate the target connection from the client connection.
+//
+//	This is important because if we use the same connection for both directions, we will have a deadlock situation where both connections are waiting for each other to finish.
+func handle(id int, clientConn net.Conn, target string) {
+	defer clientConn.Close()
 
-	<-done
-	ln.Close()
+	targetConn, err := net.DialTimeout("tcp", target, 5*time.Second)
+	if err != nil {
+		fmt.Printf("conn %d: error connecting to target %s: %v", id, target, err)
+		return
+	}
+	defer targetConn.Close()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		n := pipe(id, targetConn, clientConn)
+		fmt.Printf("conn %d: copied %d bytes from client to target", id, n)
+	}()
+
+	go func() {
+		defer wg.Done()
+		n := pipe(id, clientConn, targetConn)
+		fmt.Printf("conn %d: copied %d bytes from target to client", id, n)
+	}()
+	wg.Wait()
+	fmt.Println("connection is now closed for client", clientConn.RemoteAddr())
+}
+
+func pipe(id int, dst, src net.Conn) int64 {
+	n, err := io.Copy(dst, src)
+	if err != nil {
+		log.Printf("conn %d: %v", id, err)
+		// Something broke, so close both to unblock the other copy.
+		dst.Close()
+		src.Close()
+		return n
+	}
+	// Clean EOF: tell dst we are done sending, but keep reading from it.
+	if tcp, ok := dst.(*net.TCPConn); ok {
+		tcp.CloseWrite()
+	}
+	return n
 }
