@@ -12,22 +12,6 @@ import (
 	"github.com/subhroacharjee/forwarder/internal"
 )
 
-func broadcastMessageFromTarget(conn net.Conn, bc internal.BroadcastChannel, done chan struct{}) {
-	for {
-		// The issue with io.Copy is the when the target connection is closed, the buffer still stay alive and there is no way of knowing that the target connection is closed.
-		// Need to find a way to detect that the target connection is closed and then close the broadcast channel and exit the loop.
-		_, err := io.Copy(bc, conn)
-		if err != nil {
-			fmt.Printf("error copying from target to broadcast channel: %v \n", err)
-			bc.Close()
-			close(done)
-			return
-
-		}
-	}
-
-}
-
 func main() {
 	// first we need to accept parameters from the command line
 	// -listen <lhost:lport> -target <thost:tport>
